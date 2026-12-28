@@ -154,7 +154,7 @@ const _: () = assert!(std::mem::size_of::<GpuTexDesc>() == 16);
 
 /// 128-byte GPU light payload (matches `GpuLight` in `shaders.metal`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct GpuLight {
     pub profile: [f32; 4],   // angular texture id, radiance scale, camera visibility, falloff smoothing
     pub pos_kind: [f32; 4],  // xyz = pos, w = kind (0=sun, 1=point, 2=spot, 3=area_rect, 4=area_disk, 5=mesh_emitter)
@@ -174,7 +174,7 @@ pub struct GpuEnvHeader {
     pub sh_l2: [[f32; 4]; 9], // 144 B
     pub dims: [u32; 4],       // width, height, total_weight_bits, rotation_rad_bits
     pub mip_info: [u32; 4],   // mip0_offset, mip0_w, mip0_h, num_mips
-    pub _pad: [u32; 4],       // bg_blur_bits, bg_exposure_scale_bits, 0, 0
+    pub _pad: [u32; 4],       // bg_blur_bits, bg_exposure_scale_bits, glowing quad count, index of the first one in `lights`
     pub vol_sigma: [f32; 4],  // rgb = scatter_albedo (0..1), w = extinction density sigma_t (m^-1)
     pub vol_params: [f32; 4], // x = anisotropy g, y = max_distance, z = height_falloff k, w = height_base z0
     pub vol_emit: [f32; 4],   // rgb = volumetric emission radiance/m, w = 0
@@ -818,6 +818,64 @@ pub fn pack_scene_non_geometry_only(
     packed
 }
 
+/// Rectangles of glowing mesh that the scene does not list as lights, such as softboxes with a painted
+/// falloff. The path tracer steers paths towards them; the values here only shape that choice.
+pub(crate) fn glowing_quads(scene: &Scene) -> Vec<GpuLight> {
+    const MOST: usize = 16;
+    let mut found: Vec<(f32, GpuLight)> = Vec::new();
+    for obj in scene.objects.iter().filter(|o| o.visible) {
+        let Some(mesh) = scene.meshes.get(obj.mesh_idx).filter(|m| m.indices.len() == 2) else { continue };
+        let material = obj.material_override.or_else(|| mesh.tri_materials.first().copied()).unwrap_or(0);
+        let Some(mat) = scene.materials.get(material as usize) else { continue };
+        let glow = Vec3::from_array(mat.pbr.emission_color) * mat.pbr.emission_luminance;
+        if glow.max_elem() <= 0.0 && !mat.svm.iter().any(|i| i.op == jolteon_ir::shader::op::SET_EMISSION) { continue }
+        // The first corner, its neighbours and the far corner.
+        let mut corners: Vec<(Vec3, Vec2)> = Vec::with_capacity(4);
+        for &i in mesh.indices.iter().flatten() {
+            let pos = obj.transform.transform_point(mesh.positions[i as usize]);
+            if corners.iter().all(|c| (c.0 - pos).len() > 1e-4) {
+                corners.push((pos, mesh.uvs.get(i as usize).copied().unwrap_or(Vec2::ZERO)));
+            }
+        }
+        if corners.len() != 4 { continue }
+        let (first, uv0) = corners[0];
+        corners.sort_by(|a, b| (a.0 - first).len().total_cmp(&(b.0 - first).len()));
+        let (x, y) = (corners[1].0 - first, corners[2].0 - first);
+        let (width, height) = (x.len(), y.len());
+        if (first + x + y - corners[3].0).len() > 1e-3 * height || (x.dot(y) / (width * height)).abs() > 1e-3 { continue }
+        let center = first + (x + y) * 0.5;
+        if scene.lights.iter().any(|l| l.mesh_emitter && (l.pos - center).len() < 1e-3 * height) { continue }
+        const GRID: usize = 6;
+        let mut mean = Vec3::ZERO;
+        for cell in 0..GRID * GRID {
+            let (u, v) = (((cell % GRID) as f32 + 0.5) / GRID as f32, ((cell / GRID) as f32 + 0.5) / GRID as f32);
+            let uv = uv0 + (corners[1].1 - uv0) * u + (corners[2].1 - uv0) * v;
+            let mut hit = jolteon_ir::shader::ShaderHit::new(first + x * u + y * v, uv);
+            hit.camera_ray = false;
+            let mut surface = jolteon_ir::shader::ShaderSurface {
+                base: Vec3::ONE, rough: 1.0, metallic: 0.0, emission: glow, trans_color: Vec3::ONE, ior: 1.5,
+                dispersion: 0.0, coat: 0.0, normal: Vec3::Z, weight: 1.0,
+            };
+            surface.shade(&mat.svm, &hit);
+            mean += surface.emission.max(Vec3::ZERO) / (GRID * GRID) as f32;
+        }
+        let strength = mean.luminance() * width * height;
+        if !strength.is_finite() || strength <= 1e-4 { continue }
+        let (right, up) = (x / width, y / height);
+        let normal = right.cross(up);
+        found.push((strength, GpuLight {
+            pos_kind: [center.x, center.y, center.z, 5.0],
+            dir_power: [normal.x, normal.y, normal.z, 0.0],
+            up_sx: [right.x, right.y, right.z, width],
+            color_sy: [mean.x, mean.y, mean.z, height],
+            extra: [up.x, up.y, up.z, 0.0],
+            ..GpuLight::default()
+        }));
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found.into_iter().take(MOST).map(|(_, quad)| quad).collect()
+}
+
 /// Pack materials, power-CDF lights, and environment buffers without touching texture pixels
 /// (pairs with zero-copy `plan_texture_heap` + `pack_textures_into`).
 pub fn pack_scene_metadata_only(
@@ -874,7 +932,7 @@ pub fn pack_scene_metadata_only(
             specular_color: [p.specular_color[0], p.specular_color[1], p.specular_color[2], 0.0],
             shader_range: [
                 offset,
-                count as u32,
+                crate::surface_programs::packed_range(&mat.svm),
                 p.transmission_depth.to_bits(),
                 p.fuzz_roughness.to_bits(),
             ],
@@ -1020,6 +1078,9 @@ pub fn pack_scene_metadata_only(
         }
     }
 
+    let quads = glowing_quads(scene);
+    lights.extend(&quads);
+
     // 4. Environment (base HDR + contiguous 5-mip prefiltered specular pyramid; disable redundant 2D CDF NEE for constant/black skies)
     let mut sh_l2 = [[0.0f32; 4]; 9];
     for i in 0..9 {
@@ -1052,7 +1113,7 @@ pub fn pack_scene_metadata_only(
             env.rotation_rad.to_bits(),
         ],
         mip_info: [mip0_offset, mip0_w, mip0_h, num_mips],
-        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), 0, 0],
+        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), quads.len() as u32, n_lights as u32],
         vol_sigma: [vol_col.x, vol_col.y, vol_col.z, vol.density.max(0.0)],
         vol_params: [
             vol.clamped_anisotropy(),

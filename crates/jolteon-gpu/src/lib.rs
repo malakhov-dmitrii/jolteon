@@ -7,6 +7,7 @@ mod metal_ffi;
 pub mod oidn3_metal;
 #[cfg(any(target_os = "macos", test))]
 mod shader_preamble;
+mod surface_programs;
 pub mod upload;
 
 #[inline]
@@ -110,6 +111,14 @@ mod imp {
         out
     }
 
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    struct ScenePathtrace {
+        programs: crate::surface_programs::CompiledPrograms,
+        features: u32,
+        pso: Option<std::rc::Rc<ComputePipeline>>,
+    }
+
     /// Native compute device with ray queries, `MetalSR` v6 (552 B), and `MetalRR` v7 (7,080 B 5-bank KPCN + SHaRC) pipelines.
     /// Compute pipelines are compiled lazily on first use so cold single-mode renders skip unused kernels.
     pub struct GpuContext {
@@ -118,7 +127,11 @@ mod imp {
         lib: Library,
         pso_realtime: OnceCell<ComputePipeline>,
         pso_shadow_denoise: OnceCell<ComputePipeline>,
+        #[cfg(not(target_os = "macos"))]
         pso_pathtrace: OnceCell<ComputePipeline>,
+        /// Path tracer built for the materials and features of the scenes rendered so far.
+        #[cfg(target_os = "macos")]
+        scene_pathtrace: std::cell::RefCell<ScenePathtrace>,
         pso_tonemap_cas: OnceCell<ComputePipeline>,
         pso_sr_analysis: OnceCell<ComputePipeline>,
         pso_sr_resolve: OnceCell<ComputePipeline>,
@@ -218,7 +231,10 @@ mod imp {
                 lib,
                 pso_realtime: OnceCell::new(),
                 pso_shadow_denoise: OnceCell::new(),
+                #[cfg(not(target_os = "macos"))]
                 pso_pathtrace: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                scene_pathtrace: Default::default(),
                 pso_tonemap_cas: OnceCell::new(),
                 pso_sr_analysis: OnceCell::new(),
                 pso_sr_resolve: OnceCell::new(),
@@ -261,7 +277,37 @@ mod imp {
 
         fn pso_realtime(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_realtime, "kernel_realtime") }
         fn pso_shadow_denoise(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_shadow_denoise, "kernel_shadow_denoise") }
+        #[cfg(not(target_os = "macos"))]
         fn pso_pathtrace(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_pathtrace, "kernel_pathtrace") }
+
+        /// Path tracer with this scene's surface programs compiled in and its unused features left out.
+        /// It is rebuilt only when a scene brings a program or a feature that was not there before.
+        #[cfg(target_os = "macos")]
+        fn scene_pathtrace(&self, scene: &Scene, opts: u32) -> Result<std::rc::Rc<ComputePipeline>, String> {
+            const VOLUME: u32 = 1 << 16;
+            const DISPERSION: u32 = 1 << 17;
+            let mut slot = self.scene_pathtrace.borrow_mut();
+            let mut features = slot.features | opts | u32::from(scene.volume.density > 0.0) * VOLUME;
+            let mut grew = false;
+            for mat in &scene.materials {
+                let disperses = mat.pbr.transmission_dispersion > 0.0 || mat.svm.iter().any(|i| i.op == jolteon_ir::shader::op::SET_DISPERSION);
+                features |= u32::from(disperses) * DISPERSION;
+                grew |= slot.programs.add(&mat.svm).map_err(|()| "two surface programs share a hash".to_string())?;
+            }
+            if grew || features != slot.features || slot.pso.is_none() {
+                let source = crate::shader_preamble::generate()
+                    + &slot.programs.define()
+                    + &format!("#define PT_FEATURES {features}u\n")
+                    + MSL_SOURCE;
+                let lib = self.device.new_library_with_source(&source)?;
+                slot.features = features;
+                slot.pso = Some(std::rc::Rc::new(self.device.new_compute_pipeline(&lib, "kernel_pathtrace")?));
+            }
+            Ok(slot.pso.clone().expect("built above"))
+        }
+        /// The SPIR-V kernel is compiled ahead of time and interprets the surface programs.
+        #[cfg(not(target_os = "macos"))]
+        fn scene_pathtrace(&self, _: &Scene, _: u32) -> Result<&ComputePipeline, String> { self.pso_pathtrace() }
         fn pso_tonemap_cas(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_tonemap_cas, "kernel_tonemap_cas") }
         fn pso_sr_analysis(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_analysis, "kernel_sr_analysis") }
         fn pso_sr_resolve(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_resolve, "kernel_sr_resolve") }
@@ -326,7 +372,7 @@ mod imp {
             }
             // The network reads zeros outside the image, which leaves small bright shapes on the
             // edge noisy. Give it mirrored pixels there instead, wide enough for the coarse levels.
-            const BORDER: usize = 128;
+            const BORDER: usize = 64;
             let (pw, ph) = (width + 2 * BORDER, height + 2 * BORDER);
             let pipes = self.oidn3_pipes()?;
             let weights = self.oidn3_spatial_weights()?;
@@ -360,6 +406,8 @@ mod imp {
         pub fn warm_pipelines(&self, cfg: &RenderConfig) {
             match cfg.engine {
                 RenderEngineKind::Path => {
+                    // On macOS the path tracer is built for the scene, which is not known yet.
+                    #[cfg(not(target_os = "macos"))]
                     let _ = self.pso_pathtrace();
                     if cfg.denoise.is_oidn3() {
                         #[cfg(target_os = "macos")]
@@ -1279,7 +1327,7 @@ mod imp {
             pass.dims_spp_bounces[2] = spp;
             pass.flags_seed[2] = cfg.seed.wrapping_add(left.wrapping_mul(0x9E37_79B9));
             scratch.fp_buf.as_mut().expect("fp_buf ensured").as_mut_slice::<GpuFrameParams>(1)[0] = pass;
-            ctx.queue.dispatch_2d_args_sync(ctx.pso_pathtrace()?, &path_args(gpu_scene, scratch), w, h)?;
+            ctx.queue.dispatch_2d_args_sync(&*ctx.scene_pathtrace(scene, fp.opts[0])?, &path_args(gpu_scene, scratch), w, h)?;
             let (mut sum, before) = scratch
                 .traced
                 .take()
@@ -1417,7 +1465,8 @@ mod imp {
                     Ok(())
                 };
 
-                let pso_pt = ctx.pso_pathtrace()?;
+                let pso_pt = ctx.scene_pathtrace(scene, fp.opts[0])?;
+                let pso_pt = &*pso_pt;
 
                 if multi_pass {
                     let mut acc_beauty: Vec<[f32; 4]> = vec![[0.0; 4]; n];
@@ -3126,6 +3175,56 @@ mod tests {
                 "GPU rough glass [{name}] {m_gpu:.4} disagrees with CPU {m_cpu:.4} ({:+.2}%)",
                 rel * 100.0
             );
+        }
+    }
+
+    /// Steering paths towards a glowing quad changes the noise only. Cut into two triangles that are
+    /// separate objects, the same quad is not recognised and only the BSDF finds it.
+    #[test]
+    fn gpu_glowing_quad_is_steered_to_without_bias() {
+        use jolteon_cpu::fixtures::make_plane;
+        use jolteon_ir::{shader::compile, DenoiseMode, EnvPreset};
+        let Some(ctx) = test_gpu_context() else { return };
+        for (metalness, roughness) in [(0.0, 0.6), (1.0, 0.4), (0.0, 0.1)] {
+            let render = |steered: bool| {
+                let mut scene = Scene::default();
+                scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+                let mut p = OpenPbrParams { specular_roughness: roughness, base_metalness: metalness, ..Default::default() };
+                p.base_color = [0.4; 3];
+                let floor = scene.add_mesh(make_plane("floor", 8.0));
+                let grey = scene.add_material(Material::from_pbr("grey", p));
+                let mut lamp = Material::from_pbr("lamp", OpenPbrParams { base_color: [0.0; 3], specular_weight: 0.0, ..Default::default() });
+                lamp.svm = compile("emission=uv*30").unwrap();
+                let glow = scene.add_material(lamp);
+                let mut obj = SceneObject::new(0, "floor", floor);
+                obj.material_override = Some(grey);
+                scene.add_object(obj);
+                let quad = make_plane("lamp", 1.0);
+                assert_eq!(quad.indices.len(), 2);
+                let at = jolteon_ir::Mat4::from_translation(Vec3::new(0.6, 0.8, 1.5));
+                let parts: Vec<_> = if steered { vec![quad] } else {
+                    quad.indices.iter().map(|&tri| { let mut half = quad.clone(); half.indices = vec![tri]; half.tri_materials.truncate(1); half }).collect()
+                };
+                let meshes: Vec<_> = parts.into_iter().map(|m| scene.add_mesh(m)).collect();
+                for mesh in meshes {
+                    let mut obj = SceneObject::new(scene.objects.len() as u32, "lamp", mesh);
+                    obj.material_override = Some(glow);
+                    obj.set_transform(at);
+                    scene.add_object(obj);
+                }
+                assert_eq!(crate::upload::glowing_quads(&scene).len(), usize::from(steered));
+                scene.camera.pos = Vec3::new(0.0, -2.0, 1.0);
+                scene.camera.target = Vec3::ZERO;
+                scene.camera.fov_y_deg = 30.0;
+                let cfg = RenderConfig { width: 32, height: 32, engine: RenderEngineKind::Path, spp: 2048, max_bounces: 3,
+                    adaptive_threshold: 0.0, denoise: DenoiseMode::Off, bloom_strength: 0.0, indirect_clamp: 0.0,
+                    filter_glossy: false, ..RenderConfig::default() };
+                let out = render_scene_gpu(&ctx, &scene, &cfg).unwrap().buffers.beauty;
+                out.iter().map(|c| c.luminance() as f64).sum::<f64>() / out.len() as f64
+            };
+            let (with, without) = (render(true), render(false));
+            println!("metal {metalness} rough {roughness}: steered {with:.4} plain {without:.4}");
+            assert!((with / without - 1.0).abs() < 0.015, "metal {metalness} rough {roughness}: {with:.4} vs {without:.4}");
         }
     }
 
